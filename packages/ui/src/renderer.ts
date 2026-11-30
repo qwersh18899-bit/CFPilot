@@ -279,6 +279,20 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
      * 不回填的话，一个 Workers 实例被顺手更新一次就会被悄悄改成 Pages。
      */
     dataPlaneMode?: 'pages' | 'workers'
+    dataHost?: string
+    /** 节点域名解析结果（以平台真实绑定为准，含未生效状态） */
+    nodeHost?: string
+    nodeHostSource?: string
+    nodeHostWarning?: string
+    nodeHostState?: 'active' | 'initializing' | 'unbound' | 'unknown'
+    /** 控制面当前生效的域名（自定义域名优先，未绑定才回落 pages.dev） */
+    controlHost?: string
+    controlHostSource?: string
+    controlHostWarning?: string
+    controlCustomDomain?: string
+    panelCustomUrl?: string
+    /** 部署阶段：ready / domain-pending（域名等待确认） */
+    phase?: 'ready' | 'domain-pending'
     deployedAt?: string
     at?: string
   }
@@ -1364,8 +1378,14 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
    */
   function syncDataPlaneUI(): void {
     const mode = readDataPlane()
-    const field = document.getElementById('dataHostField')
-    if (field) field.style.display = mode === 'workers' ? 'block' : 'none'
+    const label = document.getElementById('dataHostLabel')
+    if (label) {
+      label.textContent = mode === 'workers' ? '节点域名（Workers 模式必填）' : '节点域名（Pages 模式可选）'
+    }
+    const input = document.getElementById('dataHost') as HTMLInputElement | null
+    if (input) {
+      input.placeholder = mode === 'workers' ? '必填，如 w1.example.com' : '可留空，如 w1.example.com'
+    }
   }
 
   /**
@@ -1530,6 +1550,21 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
         log('请先点击「检查部署状态」按钮判断部署操作选择', 'warn')
         return
       }
+
+      // Workers 模式必须填节点域名：workers.dev 生产域名会被 Cloudflare 阻断。
+      // ⚠️ 必须在建 KV / setBusy 之前拦下 —— 否则会留下一个没有清单的空实例。
+      const plane = readDataPlane()
+      const hostValue = $('dataHost').value.trim()
+      if (plane === 'workers' && !hostValue) {
+        log('Workers 模式必须填写自定义节点域名（workers.dev 生产域名会被 Cloudflare 阻断）', 'err')
+        const input = document.getElementById('dataHost') as HTMLInputElement | null
+        if (input) {
+          input.focus()
+          input.style.outline = '2px solid var(--danger, #e5484d)'
+          setTimeout(() => { input.style.outline = '' }, 2000)
+        }
+        return
+      }
       let kvId = select.value
       if (mode === 'fresh') {
         // 全新部署 = 再开一套实例：**忽略**「Cloudflare 凭据」页选中的 KV，
@@ -1602,9 +1637,10 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
             wsPath: $('wsPath').value.trim(),
             // 数据面形态：始终发送当前选中值。
             // 后端只有在「与清单不一致」时才当成形态切换（并自动清理旧数据面）。
-            dataPlaneMode: readDataPlane(),
-            // 节点域名：只写进控制面 DATA_HOST，工具不绑定（要去 Worker 的「域」标签页自己加）
-            dataHost: $('dataHost').value.trim(),
+            dataPlaneMode: plane,
+            // 节点域名：两种模式都发送；Pages 可留空，Workers 必填。
+            // 后端会真实绑定并多轮确认，不再是「只写 DATA_HOST」。
+            dataHost: hostValue,
             // 本次部署要设的面板密码（留空 = 随机 / 沿用清单）
             panelPassword: deployPw,
           },
@@ -5449,7 +5485,7 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
       } catch { /* 身份加载失败不阻断其它配置 */ }
     })()
 
-    // 生成邀请链接：meshd 登记会话并给出 2 小时有效期；界面不缓存链接。
+    // 生成邀请链接：meshd 登记会话；有效期可选 2h / 24h / 永久，界面不缓存链接。
     $('btnMeshMakeInvite')?.addEventListener('click', async () => {
       if (meshTransition()) return
       if (!meshRunning) {
@@ -5505,32 +5541,46 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
           return
         }
       }
-      const hours = Number(($('meshInviteTtl')?.value || '2').trim()) || 2
+      const ttlValue = Number(($('meshInviteTtl')?.value || '2').trim())
+      const hours = Number.isFinite(ttlValue) ? ttlValue : 2
+      const ttlSeconds = hours === 0 ? 0 : Math.round(hours * 3600)
+      const activeRelayServers = Array.isArray(active.relayServers)
+        ? (active.relayServers as Array<Record<string, unknown>>)
+          .map((relay) => ({
+            nodeId: String(relay.nodeId ?? relay.NodeID ?? '').trim(),
+            addr: String(relay.addr ?? relay.Addr ?? '').trim(),
+            token: String(relay.token ?? relay.Token ?? '').trim(),
+            blind: relay.blind === true || relay.Blind === true,
+          }))
+          .filter((relay) => relay.nodeId && relay.addr)
+        : []
       const payload = {
         network: defaults.networkName,
         psk: defaults.psk,
-        addr: ($('meshListen')?.value || '').trim() || '0.0.0.0:51820',
+        // 运行中的 meshd 会用 status.Listen 覆盖这里；保留字段只为兼容旧入口。
+        addr: String(active.listen || '').trim() || '0.0.0.0:51820',
         node_id: nodeId,
         tunnel_pub: tunnelPub,
         virtual_ip: defaults.virtualIp,
         suggested: defaults.suggestedIp,
-        monitoring_endpoint: ($('meshMonitorEndpoint')?.value || '').trim(),
-        monitoring_token: ($('meshMonitorToken')?.value || '').trim(),
-        monitoring_interval_ms: Math.max(5, Number($('meshMonitorInterval')?.value || 30)) * 1000,
-        alias: ($('meshMonitorAlias')?.value || '').trim(),
-        monitor_alias: ($('meshMonitorAlias')?.value || '').trim(),
-        relay_domain: ($('meshRelayDomain')?.value || '').trim(),
-        relay_room: ($('meshRelayRoom')?.value || '').trim(),
-        relay_connect_ip: ($('meshRelayConnectIp')?.value || '').trim(),
+        monitoring_endpoint: String(active.monitoringEndpoint || '').trim(),
+        monitoring_token: String(active.monitoringToken || '').trim(),
+        monitoring_interval_ms: Math.max(5, Number(active.monitoringIntervalMs || 30000) / 1000) * 1000,
+        alias: String(active.monitoringAlias || '').trim(),
+        monitor_alias: String(active.monitoringAlias || '').trim(),
+        relay_domain: String(active.relayDomain || '').trim(),
+        relay_room: String(active.relayRoom || '').trim(),
+        relay_connect_ip: String(active.relayConnectIp || '').trim(),
+        relay_servers: activeRelayServers,
       }
       const btn = $('btnMeshMakeInvite') as HTMLButtonElement | null
       if (btn) btn.disabled = true
       try {
-        const data = await window.cfpilot.meshInviteCreate(payload, Math.round(hours * 3600))
+        const data = await window.cfpilot.meshInviteCreate(payload, ttlSeconds)
         const out = document.getElementById('meshInviteOut') as HTMLTextAreaElement | null
         if (out) out.value = data.uri
         if (data.warning) put('meshInviteWarning', data.warning)
-        log('邀请链接已生成，' + hours + ' 小时内有效。', 'ok')
+        log(hours === 0 ? '邀请链接已生成，永久有效。' : '邀请链接已生成，' + hours + ' 小时内有效。', 'ok')
         await refreshMeshInvites()
       } catch (err) {
         log('生成邀请链接失败：' + (err instanceof Error ? err.message : String(err)), 'err')
@@ -5632,6 +5682,7 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
       }
       setDisabled('btnMeshStop', busy || !meshRunning)
       setDisabled('btnMeshAdvanced', busy)
+      setDisabled('btnMeshInfo', busy || !meshActiveProfile)
       setDisabled('btnMeshReset', busy)
       setDisabled('btnMeshSave', busy)
       setDisabled('btnMeshProfileCreate', busy || meshRunning)
@@ -5680,9 +5731,57 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
       await window.cfpilot.meshProfileSave(name, config)
     }
 
-    const startMeshWithConfig = async (profileName: string, config: Record<string, unknown>): Promise<boolean> => {
+    const meshRelayServerOf = (cfg: Record<string, unknown>): Record<string, unknown> => {
+      const list = Array.isArray(cfg.relayServers) ? cfg.relayServers : []
+      const first = list[0]
+      return first && typeof first === 'object' ? first as Record<string, unknown> : {}
+    }
+
+    const meshHasRelay = (cfg: Record<string, unknown>): boolean => {
+      if (String(cfg.relayDomain ?? cfg.RelayDomain ?? '').trim()) return true
+      const server = meshRelayServerOf(cfg)
+      return Boolean(String(server.addr ?? server.Addr ?? '').trim())
+    }
+
+    const confirmMeshRelayStart = (cfg: Record<string, unknown>): boolean => {
+      if (meshHasRelay(cfg)) return true
+      return window.confirm(
+        '当前没有配置任何中继。\n\n' +
+        '没有中继时，只有同一局域网，或双方都有公网可达地址，才能直连；' +
+        '跨 NAT / 跨运营商的设备大概率一直握手失败。\n\n' +
+        '建议先在「高级设置」填写 CF 盲中继域名，或服务器中继（节点 ID + 地址）。\n\n' +
+        '仍要仅直连启动吗？'
+      )
+    }
+
+    // 表单里只填了一半的中继要直接拦住，不能静默丢弃后当成「仅直连」启动。
+    const meshRelayInputError = (): string | null => {
+      const id = ($('meshRelayServerId') as HTMLInputElement | null)?.value.trim() || ''
+      const addr = ($('meshRelayServerAddr') as HTMLInputElement | null)?.value.trim() || ''
+      const token = ($('meshRelayServerToken') as HTMLInputElement | null)?.value.trim() || ''
+      const mode = (document.getElementById('meshRelayServerMode') as HTMLSelectElement | null)?.value || 'token'
+      if (!id && !addr) return null
+      if (!id) return '服务器中继缺少「中继节点 ID」；要使用云服务器中继，节点 ID 和地址必须同时填写。'
+      if (!addr) return '服务器中继缺少「中继地址（IP:端口）」；要使用云服务器中继，节点 ID 和地址必须同时填写。'
+      if (mode === 'token' && !token) return '当前是令牌中继模式，但「中继准入令牌」为空。请补全令牌，或把模式改成零知识盲中继。'
+      return null
+    }
+
+    const validateMeshRelayInputs = (): boolean => {
+      const error = meshRelayInputError()
+      if (!error) return true
+      log(error, 'warn')
+      window.alert(error)
+      return false
+    }
+
+    const startMeshWithConfig = async (profileName: string, config: Record<string, unknown>, options: { restart?: boolean; showInfo?: boolean } = {}): Promise<boolean> => {
       if (!profileName) {
         log('请先创建或选择一个网络。', 'warn')
+        return false
+      }
+      if (!confirmMeshRelayStart(config)) {
+        log('已取消启动。请先在「高级设置」配置至少一种中继，或再次启动并确认仅直连。', 'warn')
         return false
       }
       if (!beginMeshAction('starting')) return false
@@ -5733,8 +5832,18 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
         } catch (err) {
           log('组网已启动，但档案保存失败，重启后可能无法自动恢复。' + (err instanceof Error ? ' ' + err.message : ''), 'warn')
         }
-        log('组网已启动。', 'ok')
+        if (options.restart) {
+          log('组网已重启，新参数已生效。', 'ok')
+        } else {
+          log('组网已启动。其他设备无需填写网络名或密钥：把「邀请设备」里的链接发过去，对方粘贴即可加入。', 'ok')
+        }
+        if (!meshHasRelay(cfg)) {
+          log('注意：当前未配置任何中继，只有同局域网或公网可达的设备能直连。', 'warn')
+        }
         await refreshMeshStatus()
+        if (!options.restart && options.showInfo) {
+          window.setTimeout(() => ($('btnMeshInfo') as HTMLButtonElement | null)?.click(), 0)
+        }
         return true
       } catch (err) {
         log('启动失败：' + (err instanceof Error ? err.message : String(err)), 'err')
@@ -5761,13 +5870,14 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
       })
       meshPeers = []
       renderMeshPeers()
+      if (!validateMeshRelayInputs()) return
       const cfg = collectMeshConfig()
       if (!cfg.networkName || !cfg.psk || !cfg.virtualIp) {
         log('网络参数生成失败，请打开高级设置手动填写。', 'err')
         return
       }
       const name = String(cfg.networkName)
-      if (await startMeshWithConfig(name, cfg)) {
+      if (await startMeshWithConfig(name, cfg, { showInfo: true })) {
         const input = $('meshSetupNetwork')
         if (input) input.value = ''
         switchMeshSetupTab('create')
@@ -5797,13 +5907,14 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
         // 避免把旧值带进新网络。
         clearMeshConfigForm()
         applyMeshFieldValues(meshInviteFormValues(parsed))
+        if (!validateMeshRelayInputs()) return
         meshPeers = parsed.peerNodeId
           ? [{ nodeId: parsed.peerNodeId, addr: parsed.peerAddr || '', staticPub: parsed.peerPub || '', virtualIp: parsed.peerVip || '', name: parsed.peerName || undefined }]
           : []
         renderMeshPeers()
         const cfg = collectMeshConfig()
         const name = String(cfg.networkName || '邀请网络')
-        if (await startMeshWithConfig(name, cfg) && input) input.value = ''
+        if (await startMeshWithConfig(name, cfg, { showInfo: false }) && input) input.value = ''
       } catch (err) {
         log('加入网络失败：' + (err instanceof Error ? err.message : String(err)), 'err')
       }
@@ -5820,13 +5931,19 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
         log('当前网络配置不存在，请重新选择。', 'warn')
         return
       }
-      applyMeshSaved(saved)
-      const cfg = collectMeshConfig()
-      await startMeshWithConfig(meshActiveProfile, cfg)
+      // 直接使用服务端档案，不再从表单二次拼装：表单映射漏字段会让
+      // 「重启组网」把 networkName / PSK 丢掉（曾报 NetworkName 不能为空）。
+      const cfg = { ...saved }
+      if (!cfg.networkName || !cfg.psk || !cfg.virtualIp) {
+        log('当前网络档案缺少网络名称、密钥或本机虚拟 IP，请点「编辑参数」补齐后再启动。', 'warn')
+        return
+      }
+      await startMeshWithConfig(meshActiveProfile, cfg, { showInfo: !meshRunning })
     })
 
     $('btnMeshSave')?.addEventListener('click', async () => {
       if (meshTransition()) return
+      if (!validateMeshRelayInputs()) return
       const cfg = collectMeshConfig()
       if (!cfg.networkName || !cfg.psk || !cfg.virtualIp) {
         log('请填写网络名称、网络密钥和本机虚拟 IP。', 'warn')
@@ -5861,7 +5978,15 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
           }
         }
         closeMeshAdvanced()
-        log('高级设置已保存。' + (meshRunning ? '重启组网后生效。' : ''), 'ok')
+        if (meshRunning) {
+          log('参数已保存，正在重启组网…', 'ok')
+          const restarted = await startMeshWithConfig(name, cfg, { restart: true })
+          if (!restarted) {
+            log('参数已保存，但组网重启失败；请按上面的错误修正后点「启动组网」。', 'warn')
+          }
+        } else {
+          log('高级设置已保存；启动组网后生效。', 'ok')
+        }
         await refreshMeshProfiles()
       } catch (err) {
         log('保存失败：' + (err instanceof Error ? err.message : String(err)), 'err')
@@ -6253,6 +6378,7 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
         punchKind?: string
       }>
     }
+    let lastMeshStatus: MeshStatus | null = null
     const shortId = (s: string): string => (!s ? '—' : s.length > 8 ? s.slice(0, 8) : s)
     const readableName = (name: string | undefined, fallback: string): string => {
       const raw = (name || '').trim()
@@ -6286,6 +6412,7 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
       }
       if (request <= appliedStatusRequest) return
       appliedStatusRequest = request
+      lastMeshStatus = data
       const running = !!data.running
       serviceTransition = data.transition === 'starting' || data.transition === 'stopping' ? data.transition : undefined
       const transition = meshTransition()
@@ -6366,7 +6493,7 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
           if (title) title.textContent = transitionLabel || (running ? '等待对端连接…' : '组网未启动')
           if (text) {
             text.textContent = transition ? '' : running
-              ? '请确认对端已启动，且两端使用同一网络和盲中继房间。'
+              ? '其他设备无需填写网络名或密钥：在「邀请设备」生成链接，对方粘贴即可。若对方已加入仍连不上，再检查两端中继配置。'
               : '选择已保存的网络或创建网络。'
           }
         }
@@ -6402,6 +6529,9 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
       }
       const peerBadge = document.getElementById('meshPeerBadge')
       if (peerBadge) peerBadge.textContent = `${peers.length} 个对端`
+
+      const infoModal = document.getElementById('meshInfoModal')
+      if (infoModal && !infoModal.hidden) renderMeshInfo()
 
       // ---- 节点列表（只放对端；为空时给一行可操作的提示） ----
       const tbody = document.getElementById('meshLivePeers')
@@ -6604,7 +6734,8 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
       if (!list) return
       list.textContent = ''
       const now = Date.now()
-      const active = sessions.filter(s => !s.revoked && s.expiresAtMs > now)
+      // expiresAtMs=0 是永久链接：不能当成「已过期」过滤掉。
+      const active = sessions.filter(s => !s.revoked && (s.expiresAtMs === 0 || s.expiresAtMs > now))
       const guestCount = active.reduce((sum, s) => sum + (s.guests?.length || 0), 0)
       if (badge) badge.textContent = `${guestCount} 台加入`
       if (active.length === 0) {
@@ -6621,7 +6752,9 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
         main.className = 'g-main'
         const title = document.createElement('span')
         title.className = 'g-name'
-        title.textContent = `邀请 · 剩余 ${formatRemain(session.expiresAtMs - now)}`
+        title.textContent = session.expiresAtMs === 0
+          ? '邀请 · 永久有效'
+          : `邀请 · 剩余 ${formatRemain(session.expiresAtMs - now)}`
         const meta = document.createElement('span')
         meta.className = 'g-meta'
         const guests = session.guests || []
@@ -6632,9 +6765,12 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
         const revoke = document.createElement('button')
         revoke.className = 'btn btn-ghost'
         revoke.textContent = '移除记录'
-        revoke.title = '只移除本机记录；已拿到链接的设备仍可在到期前加入'
+        revoke.title = '只移除本机记录；已经发出的链接不会因此失效'
         revoke.addEventListener('click', async () => {
-          if (!window.confirm('移除这条邀请记录？已经拿到链接的设备仍可在到期前加入；要立即阻止，请删除网络并重新创建。')) return
+          const warning = session.expiresAtMs === 0
+            ? '移除这条永久邀请记录？已经拿到链接的设备仍可随时加入；要真正阻止，必须更换网络密钥并重建网络。'
+            : '移除这条邀请记录？已经拿到链接的设备仍可在到期前加入；要立即阻止，请更换网络密钥并重建网络。'
+          if (!window.confirm(warning)) return
           try {
             await window.cfpilot.meshInviteRevoke(session.id)
             log('邀请记录已移除。', 'ok')
@@ -6680,6 +6816,153 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
         }
       }
     }
+
+    let meshInfoRevealSecret = false
+
+    const activeMeshConfig = (): Record<string, unknown> => (meshActiveProfile && meshProfiles[meshActiveProfile]) ? meshProfiles[meshActiveProfile] : {}
+
+    const meshInfoRelayText = (cfg: Record<string, unknown>): string => {
+      const parts: string[] = []
+      const domain = String(cfg.relayDomain ?? cfg.RelayDomain ?? '').trim()
+      if (domain) {
+        const room = String(cfg.relayRoom ?? cfg.RelayRoom ?? '').trim()
+        parts.push('CF 盲中继：' + domain + (room ? '（房间 ' + room + '）' : ''))
+      }
+      const servers = Array.isArray(cfg.relayServers) ? cfg.relayServers as Array<Record<string, unknown>> : []
+      servers.forEach((server, index) => {
+        const addr = String(server.addr ?? server.Addr ?? '').trim()
+        if (!addr) return
+        const blind = server.blind === true || server.Blind === true
+        parts.push('服务器中继' + (servers.length > 1 ? String(index + 1) : '') + '：' + addr + '（' + (blind ? '盲中继' : '令牌中继') + '）')
+      })
+      return parts.length > 0 ? parts.join('；') : '未配置（仅直连）'
+    }
+
+    const meshInfoManualText = (cfg: Record<string, unknown>, showSecret: boolean): string => {
+      const status = lastMeshStatus
+      const running = Boolean(status?.running || meshRunning)
+      const network = String(status?.network || cfg.networkName || meshActiveProfile || '').trim() || '—'
+      const psk = String(cfg.psk || '').trim()
+      const vip = String((running ? status?.virtualIp : '') || cfg.virtualIp || '').trim() || '—'
+      const nodeId = String(status?.nodeId || cfg.nodeId || ($('meshNodeId')?.value || '') || '').trim() || '—'
+      const listen = String((running ? status?.listen : '') || cfg.listen || '').trim() || '—'
+      const tunnelPub = localStorage.getItem('cfpilot-mesh-tunnel-pub') || ''
+      const lines = [
+        '# CFPilot 当前网络参数（只读）',
+        '网络名称: ' + network,
+        '网络密钥: ' + (psk ? (showSecret ? psk : '（已隐藏，点「显示密钥」查看）') : '—'),
+        '本机虚拟 IP: ' + vip,
+        '本机节点 ID: ' + nodeId,
+        '本机隧道公钥: ' + (tunnelPub || '—'),
+        'UDP 监听: ' + listen,
+      ]
+      const domain = String(cfg.relayDomain ?? cfg.RelayDomain ?? '').trim()
+      if (domain) {
+        lines.push('CF 盲中继域名: ' + domain)
+        const room = String(cfg.relayRoom || '').trim()
+        if (room) lines.push('CF 盲中继房间: ' + room)
+        const connectIp = String(cfg.relayConnectIp || '').trim()
+        if (connectIp) lines.push('WSS 入口 IP: ' + connectIp)
+      }
+      const servers = Array.isArray(cfg.relayServers) ? cfg.relayServers as Array<Record<string, unknown>> : []
+      servers.forEach((server, index) => {
+        const id = String(server.nodeId ?? server.NodeID ?? '').trim()
+        const addr = String(server.addr ?? server.Addr ?? '').trim()
+        if (!id && !addr) return
+        const blind = server.blind === true || server.Blind === true
+        const token = String(server.token ?? server.Token ?? '').trim()
+        lines.push('服务器中继' + (servers.length > 1 ? String(index + 1) : '') + ': ' + (id || '—') + ' @ ' + (addr || '—') + '（' + (blind ? '零知识盲中继' : '令牌中继') + '）')
+        if (!blind) lines.push('中继准入令牌: ' + (token ? (showSecret ? token : '（已隐藏）') : '—（未填写）'))
+      })
+      if (servers.length === 0 && !domain) lines.push('中继: 未配置（仅直连）')
+      lines.push(
+        '',
+        '# 其他设备无需手抄以上参数：在「邀请设备」生成链接，对方粘贴即可加入。',
+        '# 若必须手动填写：网络名称、网络密钥、中继参数照抄；',
+        '# 虚拟 IP 改成同一 /24 内未占用的地址；节点 ID 与隧道公钥由对方本机自动生成，不要复制本机的。',
+      )
+      return lines.join('\n')
+    }
+
+    const renderMeshInfo = (): void => {
+      const cfg = activeMeshConfig()
+      const status = lastMeshStatus
+      const running = Boolean(status?.running || meshRunning) && !meshTransition()
+      put('meshInfoStatus', running ? '运行中' : '未运行')
+      put('meshInfoNetwork', String(status?.network || cfg.networkName || meshActiveProfile || '—'))
+      put('meshInfoVip', String((running ? status?.virtualIp : '') || cfg.virtualIp || '—'))
+      put('meshInfoNode', String(status?.nodeId || cfg.nodeId || ($('meshNodeId')?.value || '') || '—'))
+      put('meshInfoListen', String((running ? status?.listen : '') || cfg.listen || '—'))
+      put('meshInfoRelay', meshInfoRelayText(cfg))
+      const warn = $('meshInfoRelayWarn')
+      if (warn) warn.hidden = meshHasRelay(cfg)
+      const invite = $('btnMeshInfoInvite') as HTMLButtonElement | null
+      if (invite) invite.disabled = !running
+      const manual = document.getElementById('meshInfoManual') as HTMLTextAreaElement | null
+      if (manual) manual.value = meshInfoManualText(cfg, meshInfoRevealSecret)
+      const reveal = $('btnMeshInfoReveal')
+      if (reveal) reveal.textContent = meshInfoRevealSecret ? '隐藏密钥' : '显示密钥'
+    }
+
+    const openMeshInfo = async (): Promise<void> => {
+      if (!meshActiveProfile && !meshRunning) {
+        log('还没有当前网络，请先创建或加入网络。', 'warn')
+        return
+      }
+      meshInfoRevealSecret = false
+      renderMeshInfo()
+      const modal = $('meshInfoModal')
+      if (modal) modal.hidden = false
+      // 隧道公钥只在首次身份加载时写入 localStorage；如果还没有，补一次。
+      if (!localStorage.getItem('cfpilot-mesh-tunnel-pub')) {
+        try {
+          const resp = await fetch('/api/mesh/identity')
+          const identity = await resp.json().catch(() => ({}))
+          if (resp.ok && identity.tunnelPub) localStorage.setItem('cfpilot-mesh-tunnel-pub', identity.tunnelPub)
+          if (resp.ok && identity.nodeId) localStorage.setItem('cfpilot-mesh-node-id', identity.nodeId)
+        } catch { /* 只读信息缺公钥不影响查看 */ }
+        renderMeshInfo()
+      }
+    }
+
+    const closeMeshInfo = (): void => {
+      const modal = $('meshInfoModal')
+      if (modal) modal.hidden = true
+      meshInfoRevealSecret = false
+    }
+
+    $('btnMeshInfo')?.addEventListener('click', () => void openMeshInfo())
+    $('btnMeshInfoClose')?.addEventListener('click', closeMeshInfo)
+    $('meshInfoModal')?.addEventListener('click', (event) => {
+      if (event.target === event.currentTarget) closeMeshInfo()
+    })
+    $('btnMeshInfoReveal')?.addEventListener('click', () => {
+      meshInfoRevealSecret = !meshInfoRevealSecret
+      const manual = document.getElementById('meshInfoManual') as HTMLTextAreaElement | null
+      if (manual) manual.value = meshInfoManualText(activeMeshConfig(), meshInfoRevealSecret)
+      const reveal = $('btnMeshInfoReveal')
+      if (reveal) reveal.textContent = meshInfoRevealSecret ? '隐藏密钥' : '显示密钥'
+    })
+    $('btnMeshInfoCopy')?.addEventListener('click', () => {
+      if (!meshInfoRevealSecret && !window.confirm('手动配置包含网络密钥与中继令牌。复制到剪贴板？')) return
+      copy(meshInfoManualText(activeMeshConfig(), true))
+    })
+    $('btnMeshInfoConfigureRelay')?.addEventListener('click', () => {
+      closeMeshInfo()
+      openMeshAdvanced()
+    })
+    $('btnMeshInfoInvite')?.addEventListener('click', () => {
+      closeMeshInfo()
+      if (!meshRunning) {
+        log('请先启动组网，再生成邀请链接。', 'warn')
+        return
+      }
+      $('btnMeshMakeInvite')?.click()
+      $('meshInviteCard')?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    })
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && !($('meshInfoModal')?.hidden ?? true)) closeMeshInfo()
+    })
 
     const disconnectMeshPeer = async (nodeId: string, name: string): Promise<void> => {
       if (!window.confirm(`断开与“${readableName(name, shortId(nodeId))}”的连接？仅本机生效，可随时恢复。`)) return
@@ -7862,9 +8145,9 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
       // 现在这个值来自后端对**当前账号**的实时查询（Worker 绑定 / workers.dev 兜底），
       // 每次「检查部署状态」都会覆盖一次，用户看到的就是当前账号真实的节点域名。
       const hostInput = document.getElementById('dataHost') as HTMLInputElement | null
-      const nodeHost = (status as { nodeHost?: string; nodeHostSource?: string; nodeHostWarning?: string }).nodeHost ?? ''
-      const nodeHostSource = (status as { nodeHostSource?: string }).nodeHostSource ?? ''
-      const nodeHostWarning = (status as { nodeHostWarning?: string }).nodeHostWarning ?? ''
+      const nodeHost = status.nodeHost ?? ''
+      const nodeHostSource = status.nodeHostSource ?? ''
+      const nodeHostWarning = status.nodeHostWarning ?? ''
       if (hostInput && nodeHost) {
         hostInput.value = nodeHost
         const hostTip = document.getElementById('dataHostHint')
@@ -7940,8 +8223,25 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
       // 部署实例：项目名（检查时才知道的更准）+ 部署时间
       const instanceText =
         (status.controlProject || '?') + ' / ' + (status.dataProject || '?') +
-        (status.at ? '（' + status.at + '）' : '')
+        (status.at ? '（' + status.at + '）' : '') +
+        (status.panelCustomUrl
+          ? ' · 面板 ' + status.panelCustomUrl
+          : status.controlHost
+            ? ' · 面板 https://' + status.controlHost
+            : '')
       renderDeployInstance(instanceText, true)
+
+      // 控制面自定义域名：已生效才显示为「面板地址」；
+      // initializing / 读取失败只给警告，绝不冒充「未绑定」。
+      if (status.controlCustomDomain) {
+        log('控制面自定义域名已生效：https://' + status.controlCustomDomain, 'ok')
+      }
+      if (status.controlHostWarning) {
+        log('⚠ ' + status.controlHostWarning.replace(/\n/g, ' '), 'warn')
+      }
+      if (status.phase === 'domain-pending') {
+        log('⚠ 数据面域名还未确认生效：重跑同一 KV 会从确认阶段继续，不会重复上传。', 'warn')
+      }
 
       if (status.state === 'latest') {
         setBtn('重新部署', false)

@@ -42,7 +42,7 @@ export interface KvNamespace {
  * 那是 wrangler.toml 配置层的写法）。照搬配置层写法会导致绑定被忽略或部署报错。
  */
 export interface ScriptBinding {
-  type: 'kv_namespace' | 'plain_text' | 'd1' | 'durable_object_namespace'
+  type: 'kv_namespace' | 'plain_text' | 'secret_text' | 'd1' | 'durable_object_namespace'
   name: string
   namespace_id?: string
   text?: string
@@ -127,6 +127,15 @@ export interface WorkerDomain {
 /* ------------------------------------------------------------------ */
 /* Pages                                                               */
 /* ------------------------------------------------------------------ */
+
+/** Pages 自定义域名记录（`/domains` 子接口，含 initializing 等状态） */
+export interface PagesDomainRecord {
+  name: string
+  /** active / initializing / pending / ... */
+  status?: string
+  zone_tag?: string
+  created_on?: string
+}
 
 /** Pages 项目 */
 export interface PagesProject {
@@ -269,6 +278,19 @@ export class CloudflareClient {
    * 注意：这里绝不能手动设置 Content-Type，
    * 必须让 fetch 自己带 boundary，否则 Cloudflare 会解析失败。
    */
+  /** 发送 GET 并返回原始文本（Worker 脚本内容不是 JSON 信封） */
+  // （requestForm 的说明见下方方法。）
+  private async requestText(path: string): Promise<string> {
+    const response = await fetch(`${this.apiBase}${path}`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${this.token}` },
+      signal: AbortSignal.timeout(this.timeoutMs),
+    })
+    const text = await response.text()
+    if (!response.ok) throw parseApiError(response.status, text)
+    return text
+  }
+
   private async requestForm(method: string, path: string, form: FormData): Promise<void> {
     const response = await fetch(`${this.apiBase}${path}`, {
       method,
@@ -394,6 +416,14 @@ export class CloudflareClient {
   }
 
   /** 列出账号下的 D1 数据库（用于重名检测 / 复用） */
+  /** 删除 D1 数据库（调用方必须先确认没有 Worker 绑定它）。 */
+  async deleteD1Database(accountId: string, databaseId: string): Promise<void> {
+    await this.request(
+      'DELETE',
+      `/accounts/${encodeURIComponent(accountId)}/d1/database/${encodeURIComponent(databaseId)}`
+    )
+  }
+
   async listD1Databases(accountId: string, name?: string): Promise<D1Database[]> {
     const query = name ? `?name=${encodeURIComponent(name)}` : ''
     return await this.request('GET', `/accounts/${accountId}/d1/database${query}`)
@@ -524,9 +554,35 @@ export class CloudflareClient {
     }
   }
 
-  /** 列出已部署的 Worker 脚本 */
+  /** 下载 Worker 脚本内容（失败时抛 CloudflareError；用于部署前备份/回滚） */
+  async getScriptContent(accountId: string, scriptName: string): Promise<string> {
+    return await this.requestText(
+      `/accounts/${encodeURIComponent(accountId)}/workers/scripts/${encodeURIComponent(scriptName)}/content`
+    )
+  }
+
+  /**
+   * 列出已部署的 Worker 脚本。
+   *
+   * CF API 返回的是 `{ id, created_on, ... }` 对象数组；早期实现把它直接当
+   * `string[]` 用，导致 detect.ts 的 `localeCompare` 在真实账号上崩溃。
+   * 在 client 边界统一收敛成脚本名，调用方不再感知 CF 原始形状。
+   */
   async listScripts(accountId: string): Promise<string[]> {
-    return await this.request('GET', `/accounts/${accountId}/workers/scripts`)
+    const result = await this.request<Array<string | { id?: unknown; name?: unknown }>>(
+      'GET',
+      `/accounts/${accountId}/workers/scripts`
+    )
+    if (!Array.isArray(result)) return []
+    return result
+      .map((item) => {
+        if (typeof item === 'string') return item
+        if (!item || typeof item !== 'object') return ''
+        if (typeof item.id === 'string') return item.id
+        if (typeof item.name === 'string') return item.name
+        return ''
+      })
+      .filter((name) => name.length > 0)
   }
 
   /**
@@ -921,18 +977,28 @@ export class CloudflareClient {
    */
   async listPagesDomains(accountId: string, name: string): Promise<string[]> {
     try {
-      const result = await this.request<Array<{ name?: string }>>(
-        'GET',
-        `/accounts/${accountId}/pages/projects/${name}/domains`
-      )
-      if (!Array.isArray(result)) return []
-      return result
-        .map((d) => (typeof d?.name === 'string' ? d.name : ''))
-        .filter((d) => d.length > 0)
+      const records = await this.listPagesDomainRecords(accountId, name)
+      return records.map((d) => d.name).filter((d) => d.length > 0)
     } catch {
       // 项目不存在 / 权限不足 / 接口变更：返回空，由调用方回落到 project.domains
       return []
     }
+  }
+
+  /**
+   * 列出 Pages 自定义域名的**记录**（含 `status`）。
+   *
+   * 与 `listPagesDomains` 的分工：那个方法为了兼容迁移流程把错误吞成空数组，
+   * 无法区分「没绑」与「读不到」。域名生效确认必须知道状态，也需要拿到错误，
+   * 所以单独提供会抛错的记录型接口（对照 Go 的 ListPagesDomains）。
+   */
+  async listPagesDomainRecords(accountId: string, name: string): Promise<PagesDomainRecord[]> {
+    const result = await this.request<PagesDomainRecord[]>(
+      'GET',
+      `/accounts/${accountId}/pages/projects/${name}/domains`
+    )
+    if (!Array.isArray(result)) return []
+    return result.filter((item) => item && typeof item.name === 'string' && item.name.length > 0)
   }
 
   /**
@@ -956,6 +1022,46 @@ export class CloudflareClient {
   /** 删除 Pages 项目 */
   async deletePagesProject(accountId: string, name: string): Promise<void> {
     await this.request('DELETE', `/accounts/${accountId}/pages/projects/${name}`)
+  }
+
+  /**
+   * 列出 Worker 的 Cron 触发器。
+   *
+   * Cloudflare 的 `GET /accounts/{id}/workers/scripts/{name}/schedules` 返回
+   * `{ result: { schedules: [{ cron, created_on, modified_on }] } }`；
+   * 没有触发器时 `schedules` 是空数组。
+   */
+  async listScriptSchedules(accountId: string, scriptName: string): Promise<Array<{ cron: string }>> {
+    const result = await this.request(
+      'GET',
+      `/accounts/${encodeURIComponent(accountId)}/workers/scripts/${encodeURIComponent(scriptName)}/schedules`,
+    )
+    const schedules = (result as { schedules?: unknown } | null)?.schedules
+    if (!Array.isArray(schedules)) return []
+    return schedules
+      .map((entry) => {
+        const cron = (entry as { cron?: unknown }).cron
+        return typeof cron === 'string' ? { cron } : null
+      })
+      .filter((entry): entry is { cron: string } => entry !== null)
+  }
+
+  /**
+   * 覆盖式设置 Worker 的 Cron 触发器。
+   *
+   * Cloudflare 的 `PUT .../schedules` 请求体是**数组**（不是 `{crons:[...]}`），
+   * 例如 `[{"cron":"17 3 * * *"}]`；它是覆盖语义，传空数组表示清除所有触发器。
+   */
+  async putScriptSchedules(
+    accountId: string,
+    scriptName: string,
+    crons: readonly string[],
+  ): Promise<void> {
+    await this.request(
+      'PUT',
+      `/accounts/${encodeURIComponent(accountId)}/workers/scripts/${encodeURIComponent(scriptName)}/schedules`,
+      crons.map((cron) => ({ cron })),
+    )
   }
 
   /**
